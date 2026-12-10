@@ -1,6 +1,7 @@
 # app.py — 遊戯王カード 多モーダル推薦（A/B実験・4列グリッド・画像互換対応）
 from __future__ import annotations
-import os, json, hashlib
+import os, json, hashlib, time, uuid
+from datetime import datetime, timezone
 from html import escape as _esc
 from io import BytesIO
 from pathlib import Path
@@ -361,6 +362,41 @@ def encode_text_to_vec(text: str) -> np.ndarray:
 
 
 # =========================
+# 操作ログ（Google スプレッドシートに 1 行ずつ追記。設定がない・失敗したときはログなしで動く）
+#   ・画像やファイル名は保存しない。session はランダムな ID（個人を特定しない）
+#   ・URL に ?tester=名前 を付けると tester 列に入る（自分の操作を分析から外すため）
+# =========================
+LOG_COLUMNS = ["ts_utc", "session", "tester", "event", "source",
+               "query", "rank", "seconds", "card", "settings"]
+
+
+@st.cache_resource(show_spinner=False)
+def _log_sheet():
+    try:
+        import gspread
+        gc = gspread.service_account_from_dict(dict(st.secrets["gcp_service_account"]))
+        return gc.open_by_key(st.secrets["LOG_SHEET_ID"]).sheet1
+    except Exception:
+        return None
+
+
+def log_event(event: str, **kw):
+    ws = _log_sheet()
+    if ws is None:
+        return
+    if "session_id" not in st.session_state:
+        st.session_state["session_id"] = uuid.uuid4().hex[:8]
+    row = {"ts_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+           "session": st.session_state["session_id"],
+           "tester": st.query_params.get("tester", ""),
+           "event": event, **kw}
+    try:
+        ws.append_row([str(row.get(c, "")) for c in LOG_COLUMNS])
+    except Exception:
+        pass                                   # ログの失敗で検索を止めない
+
+
+# =========================
 # 候補（テキスト・画像・カメラ）と基準カードの状態
 #   ・基準カードは st.session_state["name_select"]（ドロップダウン）だけで決める
 #   ・テキスト/画像/カメラは「候補」を作るだけ。候補をクリックしたときにドロップダウンへ書き込む
@@ -381,12 +417,17 @@ def _set_candidates(df: pd.DataFrame, source: str, label: str, info: Dict[str, A
     st.session_state["name_select"] = ""      # 古い基準カードの選択を外す
     st.session_state.pop("pick_note", None)
     st.session_state.pop("img_error", None)
+    st.session_state["cand_shown_at"] = time.time()          # 候補が出た時刻（選ぶまでの秒数を測る）
+    log_event("candidates_shown", source=source,
+              query=label if source == "text" else "")       # 画像のファイル名は記録しない
 
 
 def _on_name_change():
     """ドロップダウンで直接カードを選んだ → それが最優先。候補一覧は閉じる（画像の計算結果はキャッシュに残る）"""
     st.session_state.pop("pick_note", None)
     _clear_candidates()
+    if st.session_state.get("name_select"):
+        log_event("name_selected", source="name", card=st.session_state["name_select"])
 
 
 def _pick_candidate(name: str):
@@ -395,6 +436,13 @@ def _pick_candidate(name: str):
     st.session_state["cand_picked"] = name
     st.session_state["pick_note"] = (name, f"{'💬' if src == 'text' else '🖼'} {_SOURCE_LABEL.get(src, '')}"
                                            f"「**{label}**」→ 候補から選んだ **{name}** で推薦します")
+    df = st.session_state.get("cand_df")
+    names = df[COL_NAME].astype(str).tolist() if df is not None else []
+    t0 = st.session_state.get("cand_shown_at")
+    log_event("candidate_picked", source=src,
+              rank=names.index(name) + 1 if name in names else "",     # 候補の何位を選んだか
+              seconds=round(time.time() - t0, 1) if t0 else "",        # 候補が出てから選ぶまでの秒数
+              card=name)
 
 
 def _repick():
@@ -493,6 +541,7 @@ with st.sidebar:
     ab_system = "B" if ab_label.startswith("System B") else "A"
 
     st.header("🛠 検索パラメータ")
+    st.caption("ℹ️ 改善のため、操作の記録（入力の種類・選んだ順位・時間・テキスト検索の語句）を匿名で保存しています。画像は保存しません。")
     tab_name, tab_text, tab_image, tab_camera = st.tabs(["カード名", "テキスト検索", "画像から", "カメラ"])
 
     with tab_name:
@@ -954,6 +1003,10 @@ if fire:
             }
             hist = [entry] + st.session_state.get("history", [])
             st.session_state["history"] = hist[:MAX_HISTORY]
+            log_event("recommend_run",
+                      source=(st.session_state.get("cand_source") or "name") if text_note else "name",
+                      card=effective_query_name,
+                      settings=f"{ab_system}/{fusion}/top{int(topk)}/mmr={bool(use_mmr)}")
         elif results is not None:
             st.info("該当する結果がありません。")
 
