@@ -10,3 +10,4 @@ __pycache__/
 __pycache__/
 .DS_Store
 source_data/*.npy
+.streamlit/secrets.toml
